@@ -1,0 +1,24 @@
+#!/bin/sh
+#
+# PROVIDE: asus_sleep_keyd
+# REQUIRE: DEVFS
+# KEYWORD: shutdown
+#
+# Suspend on the ASUS N-KEY sleep key (Fn+F11 -> N-KEY 0x6c -> KEY_SLEEP
+# on the asus_kbd_hid evdev device) via asus-s0ix-sleep / asus_s0ix s2idle.
+# The daemon daemonizes itself (double fork + pidfile), so rc.subr runs it
+# directly and start returns immediately.
+
+. /etc/rc.subr
+
+name="asus_sleep_keyd"
+rcvar="asus_sleep_keyd_enable"
+
+command="/usr/local/sbin/asus-sleep-keyd"
+pidfile="/var/run/asus-sleep-keyd.pid"
+
+load_rc_config $name
+
+: ${asus_sleep_keyd_enable="NO"}
+
+run_rc_command "$1"

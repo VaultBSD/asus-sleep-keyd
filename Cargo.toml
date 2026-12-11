@@ -1,0 +1,12 @@
+[package]
+name = "asus-sleep-keyd"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+description = "Suspend on the ASUS N-KEY sleep key (Fn+F11) via asus_s0ix"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+strip = true

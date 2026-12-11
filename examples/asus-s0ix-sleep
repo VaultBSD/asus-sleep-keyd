@@ -1,0 +1,126 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Shared S0ix s2idle sleep/resume helper for Noctalia Suspend and acpi-lid-action.
+# Usage: asus-s0ix-sleep [--no-dpms-off]
+
+set -eu
+
+if [ "$(id -u)" -ne 0 ]; then
+	echo "asus-s0ix-sleep: must run as root" >&2
+	exit 1
+fi
+
+do_dpms_off=1
+case "${1:-}" in
+	"") ;;
+	--no-dpms-off) do_dpms_off=0 ;;
+	*) echo "usage: $0 [--no-dpms-off]" >&2; exit 2 ;;
+esac
+
+run_noctalia_cmd() {
+	cmd="$1"
+	ok=0
+	for sock in /var/run/xdg/*/noctalia-*.sock; do
+		[ -S "$sock" ] || continue
+		sock_name=${sock##*/}
+		case "$sock_name" in
+			noctalia-dmenu-*) continue ;;
+		esac
+		dir=${sock%/*}
+		wl=${sock_name#noctalia-}
+		wl=${wl%.sock}
+		uid=$(stat -f %u "$sock" 2>/dev/null || continue)
+		user=$(id -nu "$uid" 2>/dev/null || continue)
+		case "$user" in
+			""|*[!a-zA-Z0-9._-]*) continue ;;
+		esac
+		case "$wl" in
+			""|*[!a-zA-Z0-9._-]*) continue ;;
+		esac
+
+		if ! env XDG_RUNTIME_DIR="$dir" WAYLAND_DISPLAY="$wl" \
+		    su -m "$user" -c "/usr/local/bin/noctalia msg $cmd" \
+		    >/dev/null 2>&1; then
+			logger -t asus-s0ix-sleep "failed to run noctalia msg $cmd for $user ($wl)"
+			ok=1
+		fi
+	done
+	return $ok
+}
+
+if ! /sbin/kldstat -q -m asus_s0ix; then
+	logger -t asus-s0ix-sleep "asus_s0ix module is not loaded"
+	exit 1
+fi
+
+enabled=$(/sbin/sysctl -n dev.asus_s0ix.enable 2>/dev/null || echo 0)
+mode=$(/sbin/sysctl -n dev.asus_s0ix.mode 2>/dev/null || echo 0)
+dry=$(/sbin/sysctl -n dev.asus_s0ix.dry_run 2>/dev/null || echo 1)
+state=$(/sbin/sysctl -n dev.asus_s0ix.state 2>/dev/null || echo busy)
+
+if [ "$enabled" != "1" ] || [ "$mode" != "2" ] || [ "$dry" != "0" ]; then
+	logger -t asus-s0ix-sleep "asus_s0ix not ready (enable=$enabled mode=$mode dry_run=$dry)"
+	exit 1
+fi
+if [ "$state" != "idle" ]; then
+	logger -t asus-s0ix-sleep "asus_s0ix busy (state=$state)"
+	exit 1
+fi
+
+kbd_saved=""
+if [ -c /dev/backlight/asus_kbd1 ]; then
+	kbd_saved=$(/usr/bin/backlight -f /dev/backlight/asus_kbd1 -q 2>/dev/null || true)
+	case "$kbd_saved" in
+		""|*[!0-9]*) kbd_saved="" ;;
+	esac
+	if [ -n "$kbd_saved" ] && [ "$kbd_saved" != "0" ]; then
+		/usr/bin/backlight -f /dev/backlight/asus_kbd1 0 >/dev/null 2>&1 || true
+	fi
+fi
+
+if [ "$do_dpms_off" = "1" ]; then
+	run_noctalia_cmd "dpms-off" || true
+	sleep 0.2
+fi
+
+restart_wlan0=0
+if /sbin/ifconfig -l 2>/dev/null | /usr/bin/grep -qw "wlan0" && \
+    /sbin/ifconfig wlan0 2>/dev/null | /usr/bin/grep -q "UP"; then
+	restart_wlan0=1
+	/usr/sbin/service netif stop wlan0 >/dev/null 2>&1 || true
+fi
+
+logger -t asus-s0ix-sleep "entering s2idle (asus_s0ix mode=2)"
+rc=0
+if ! /usr/bin/lockf -s -t 0 /var/run/acpi-lid-sleep.lock \
+    /sbin/sysctl dev.asus_s0ix.trigger_test=1 >/dev/null 2>&1; then
+	logger -t asus-s0ix-sleep "asus_s0ix s2idle transition returned error"
+	rc=1
+fi
+
+lid_after=$(/sbin/sysctl -n dev.acpi_lid.0.state 2>/dev/null || echo 1)
+if [ "$lid_after" = "1" ]; then
+	for _try in 1 2 3; do
+		if run_noctalia_cmd "dpms-on"; then
+			break
+		fi
+		sleep 0.2
+	done
+fi
+
+if [ -n "$kbd_saved" ]; then
+	_i=0
+	while [ $_i -lt 10 ] && [ ! -c /dev/backlight/asus_kbd1 ]; do
+		sleep 0.1
+		_i=$((_i + 1))
+	done
+	if [ -c /dev/backlight/asus_kbd1 ]; then
+		/usr/bin/backlight -f /dev/backlight/asus_kbd1 "$kbd_saved" >/dev/null 2>&1 || true
+	fi
+fi
+
+if [ "$restart_wlan0" = "1" ]; then
+	/usr/sbin/daemon -f /usr/sbin/service netif start wlan0 >/dev/null 2>&1 || true
+fi
+
+exit $rc
